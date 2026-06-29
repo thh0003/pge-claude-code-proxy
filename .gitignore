@@ -1,0 +1,12 @@
+node_modules/
+# CDK / TypeScript build output
+*.js
+!jest.config.js
+*.d.ts
+dist/
+cdk.out/
+.cdk.staging/
+
+# OS / editor
+.DS_Store
+*.log
