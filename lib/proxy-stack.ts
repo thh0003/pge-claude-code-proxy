@@ -3,10 +3,12 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as route53 from 'aws-cdk-lib/aws-route53';
 import { Construct } from 'constructs';
 import {
   PROXY_PORT,
   SQUID_LOG_GROUP,
+  SQUID_DIAG_LOG_GROUP,
   renderSquidConf,
   renderCloudWatchAgentConfig,
 } from './proxy-config';
@@ -16,6 +18,12 @@ export interface ProxyStackProps extends cdk.StackProps {
   readonly corpCidrs?: string[];
   /** EC2 instance type for the proxy. Overrides `instanceType` context when set. */
   readonly instanceType?: string;
+  /** Fully-qualified custom hostname for the proxy (e.g. claude-proxy.example.com). Required. */
+  readonly domainName?: string;
+  /** Route53 hosted zone ID for the zone that owns domainName. Required. */
+  readonly hostedZoneId?: string;
+  /** Route53 hosted zone name (e.g. example.com). Required. */
+  readonly hostedZoneName?: string;
 }
 
 export class ProxyStack extends cdk.Stack {
@@ -23,6 +31,8 @@ export class ProxyStack extends cdk.Stack {
   public readonly corpCidrs: string[];
   /** Resolved EC2 instance type string (e.g. "t4g.micro"). */
   public readonly instanceTypeName: string;
+  /** Resolved custom hostname for the proxy (e.g. claude-proxy.example.com). */
+  public readonly domainName: string;
   /** Dedicated VPC hosting the proxy (single public subnet, no NAT). */
   public readonly vpc: ec2.Vpc;
   /** Security group: inbound proxy port from corporate CIDRs only. */
@@ -31,6 +41,7 @@ export class ProxyStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: ProxyStackProps = {}) {
     super(scope, id, props);
 
+    // corpCidrs MUST be validated before domain: synth({}) must throw a corpCidrs error, not a domainName error.
     this.corpCidrs = parseCorpCidrs(props.corpCidrs ?? this.node.tryGetContext('corpCidrs'));
 
     const rawInstanceType = props.instanceType ?? this.node.tryGetContext('instanceType');
@@ -38,6 +49,13 @@ export class ProxyStack extends cdk.Stack {
       typeof rawInstanceType === 'string' && rawInstanceType.trim() !== ''
         ? rawInstanceType.trim()
         : 't4g.micro';
+
+    const { domainName, hostedZoneId, hostedZoneName } = parseProxyDomain(
+      props.domainName ?? (this.node.tryGetContext('domainName') as string | undefined),
+      props.hostedZoneId ?? (this.node.tryGetContext('hostedZoneId') as string | undefined),
+      props.hostedZoneName ?? (this.node.tryGetContext('hostedZoneName') as string | undefined),
+    );
+    this.domainName = domainName;
 
     // --- Networking: dedicated VPC, single public subnet, no NAT gateway ---
     this.vpc = new ec2.Vpc(this, 'ProxyVpc', {
@@ -73,6 +91,13 @@ export class ProxyStack extends cdk.Stack {
       retention: logs.RetentionDays.THREE_MONTHS,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
+    // Diagnostics: Squid cache.log + cloud-init bootstrap output, so start/crash
+    // failures are visible in CloudWatch instead of requiring an SSM session.
+    const diagLogGroup = new logs.LogGroup(this, 'ProxyDiagnosticsLogGroup', {
+      logGroupName: SQUID_DIAG_LOG_GROUP,
+      retention: logs.RetentionDays.THREE_MONTHS,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
 
     // --- IAM role: SSM Session Manager + CloudWatch agent permissions ---
     // CloudWatchAgentServerPolicy is required for log shipping; SSM core alone
@@ -86,6 +111,7 @@ export class ProxyStack extends cdk.Stack {
       description: 'Claude Code proxy instance role (SSM Session Manager + CloudWatch agent)',
     });
     accessLogGroup.grantWrite(role);
+    diagLogGroup.grantWrite(role);
 
     // --- User-data: install Squid + CloudWatch agent, write configs inline ---
     // Configs are written via heredoc (not CDK Assets), so no s3:GetObject is
@@ -118,6 +144,9 @@ export class ProxyStack extends cdk.Stack {
       securityGroup: this.securityGroup,
       role,
       userData,
+      // Enforce IMDSv2 (token-required) so a proxied/SSRF GET cannot read the
+      // instance role credentials from the metadata endpoint.
+      requireImdsv2: true,
     });
 
     // --- Elastic IP for a stable address (preserved across auto-recovery) ---
@@ -125,6 +154,18 @@ export class ProxyStack extends cdk.Stack {
     new ec2.CfnEIPAssociation(this, 'ProxyEipAssociation', {
       allocationId: eip.attrAllocationId,
       instanceId: instance.instanceId,
+    });
+
+    // --- Route53 A record: stable hostname pointing at the EIP ---
+    const zone = route53.HostedZone.fromHostedZoneAttributes(this, 'ProxyHostedZone', {
+      hostedZoneId,
+      zoneName: hostedZoneName,
+    });
+    new route53.ARecord(this, 'ProxyARecord', {
+      zone,
+      recordName: domainName,
+      target: route53.RecordTarget.fromIpAddresses(eip.ref),
+      ttl: cdk.Duration.minutes(5),
     });
 
     // --- Auto-recovery on system status-check failure (single-instance HA) ---
@@ -146,13 +187,17 @@ export class ProxyStack extends cdk.Stack {
       `arn:${this.partition}:automate:${this.region}:ec2:recover`,
     ];
 
-    // --- Outputs: the EIP and the HTTPS_PROXY value to hand to desktops ---
+    // --- Outputs: EIP, hostname, and the ready-to-use HTTPS_PROXY value ---
     new cdk.CfnOutput(this, 'ProxyElasticIp', {
       value: eip.ref,
       description: 'Elastic IP of the Claude Code forward proxy',
     });
+    new cdk.CfnOutput(this, 'ProxyDomainName', {
+      value: domainName,
+      description: 'Custom hostname for the proxy (Route53 A record target)',
+    });
     new cdk.CfnOutput(this, 'HttpsProxyValue', {
-      value: `http://${eip.ref}:${PROXY_PORT}`,
+      value: `http://${domainName}:${PROXY_PORT}`,
       description: 'Set HTTPS_PROXY and HTTP_PROXY to this value on desktops',
     });
   }
@@ -190,13 +235,19 @@ export function parseCorpCidrs(raw: unknown): string[] {
     cidrs = raw.map(String);
   } else if (typeof raw === 'string') {
     const trimmed = raw.trim();
-    if (trimmed === '' || trimmed === 'SET_THIS') {
+    if (trimmed === '' || trimmed === UNSET_PLACEHOLDER) {
       throw new Error(MISSING);
     }
     try {
       const parsed = JSON.parse(trimmed);
       cidrs = Array.isArray(parsed) ? parsed.map(String) : [String(parsed)];
     } catch {
+      if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+        throw new Error(
+          `ProxyStack: 'corpCidrs' looks like JSON but failed to parse (${trimmed}). ` +
+            'Use a valid JSON array, e.g. ["203.0.113.0/24"].',
+        );
+      }
       cidrs = trimmed.split(',').map((s) => s.trim()).filter(Boolean);
     }
   } else {
@@ -233,4 +284,68 @@ function validateIpv4Cidr(c: string): void {
         'Supply specific corporate CIDRs.',
     );
   }
+}
+
+const DNS_NAME_RE = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i;
+// Route53 zone IDs are always uppercase (Z + uppercase alphanumeric) - no /i flag
+const ZONE_ID_RE = /^Z[A-Z0-9]+$/;
+const UNSET_PLACEHOLDER = 'SET_THIS';
+
+/**
+ * Resolve and validate the three required custom-domain props: domainName, hostedZoneId,
+ * hostedZoneName. Throws a clear, synth-time error on missing or invalid input.
+ * Domain must be within the zone using a label-boundary check (not a bare endsWith),
+ * so 'notexample.com' is rejected for zone 'example.com'.
+ */
+export function parseProxyDomain(
+  domainName: string | undefined,
+  hostedZoneId: string | undefined,
+  hostedZoneName: string | undefined,
+): { domainName: string; hostedZoneId: string; hostedZoneName: string } {
+  const dn = typeof domainName === 'string' ? domainName.trim() : '';
+  const zid = typeof hostedZoneId === 'string' ? hostedZoneId.trim() : '';
+  const zn = typeof hostedZoneName === 'string' ? hostedZoneName.trim() : '';
+
+  if (!dn || dn === UNSET_PLACEHOLDER) {
+    throw new Error(
+      "ProxyStack: 'domainName' is required - the custom hostname for the proxy (e.g. claude-proxy.example.com). " +
+        "Pass -c domainName=claude-proxy.example.com or set it in cdk.json context.",
+    );
+  }
+  if (!zid || zid === UNSET_PLACEHOLDER) {
+    throw new Error(
+      "ProxyStack: 'hostedZoneId' is required - the Route53 hosted zone ID (e.g. Z1234567890ABCDEFGHIJ). " +
+        "Pass -c hostedZoneId=Z1234567890ABCDEFGHIJ or set it in cdk.json context.",
+    );
+  }
+  if (!zn || zn === UNSET_PLACEHOLDER) {
+    throw new Error(
+      "ProxyStack: 'hostedZoneName' is required - the Route53 hosted zone name (e.g. example.com). " +
+        "Pass -c hostedZoneName=example.com or set it in cdk.json context.",
+    );
+  }
+  if (!ZONE_ID_RE.test(zid)) {
+    throw new Error(
+      `ProxyStack: 'hostedZoneId' must start with 'Z' followed by alphanumeric characters (got '${zid}'). ` +
+        'Find your zone ID in the Route53 console or via aws route53 list-hosted-zones.',
+    );
+  }
+  if (!DNS_NAME_RE.test(dn)) {
+    throw new Error(`ProxyStack: 'domainName' is not a valid DNS hostname (got '${dn}').`);
+  }
+  if (!DNS_NAME_RE.test(zn)) {
+    throw new Error(`ProxyStack: 'hostedZoneName' is not a valid DNS hostname (got '${zn}').`);
+  }
+  // Label-boundary aware within-zone check: apex (dn === zn) or strict subdomain (dn ends with '.' + zn).
+  // Normalize case so EXAMPLE.COM matches example.com (DNS is case-insensitive).
+  const dnLower = dn.toLowerCase();
+  const znLower = zn.toLowerCase();
+  if (dnLower !== znLower && !dnLower.endsWith(`.${znLower}`)) {
+    throw new Error(
+      `ProxyStack: 'domainName' '${dn}' is not within 'hostedZoneName' '${zn}'. ` +
+        `Supply a subdomain of the zone (e.g. claude-proxy.${zn}) or the apex name itself.`,
+    );
+  }
+
+  return { domainName: dn, hostedZoneId: zid, hostedZoneName: zn };
 }

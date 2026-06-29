@@ -5,7 +5,10 @@
     "exclude": ["README.md", "cdk*.json", "**/*.d.ts", "**/*.js", "node_modules", "test"]
   },
   "context": {
-    "corpCidrs": "SET_THIS",
-    "instanceType": "t4g.micro"
+    "corpCidrs": "170.85.6.0/24,170.85.8.0/24,140.177.173.0/24",
+    "instanceType": "t4g.micro",
+    "domainName": "cc-proxy.pge-devops.com",
+    "hostedZoneId": "Z1009851HRS8AQ1EL2A9",
+    "hostedZoneName": "pge-devops.com"
   }
 }

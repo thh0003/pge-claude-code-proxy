@@ -7,18 +7,27 @@ export const PROXY_PORT = 3128;
 
 /** Path where Squid writes its access log on the instance. */
 export const SQUID_ACCESS_LOG = '/var/log/squid/access.log';
+/** Path to Squid's error/diagnostic log (why it failed to start or crashed). */
+export const SQUID_CACHE_LOG = '/var/log/squid/cache.log';
+/** Path to the cloud-init / user-data bootstrap log. */
+export const CLOUD_INIT_LOG = '/var/log/cloud-init-output.log';
 
-/** CloudWatch Logs group that receives the Squid access log. */
+/** CloudWatch Logs group that receives the Squid access log (connection metadata). */
 export const SQUID_LOG_GROUP = '/claude-code-proxy/squid/access';
+/** CloudWatch Logs group that receives Squid cache.log + cloud-init bootstrap output. */
+export const SQUID_DIAG_LOG_GROUP = '/claude-code-proxy/diagnostics';
 
 /**
  * Render the Squid configuration for a transparent CONNECT forward proxy.
  *
- * The proxy tunnels to ANY host on the SSL port (443) - there is deliberately
- * no destination allowlist. Access is bounded by the `corporate_clients` source
- * ACL (defense-in-depth alongside the security group), built from the runtime
- * corporate CIDRs - the default RFC1918 `localnet` ACL is NOT used because
- * corporate desktops source from public IPs.
+ * Security model: this is an HTTPS tunneling proxy, so ONLY the CONNECT method
+ * is allowed (no plain-HTTP relay), and only to the SSL port (443). There is no
+ * destination allowlist - any external host is reachable on 443 - but requests
+ * to instance metadata (169.254.0.0/16) and loopback are denied outright to
+ * close the SSRF/credential-exfiltration path. Access is bounded by the
+ * `corporate_clients` source ACL built from the runtime corporate CIDRs (the
+ * default RFC1918 `localnet` ACL is NOT used: corporate desktops source from
+ * public IPs).
  */
 export function renderSquidConf(corpCidrs: string[]): string {
   if (corpCidrs.length === 0) {
@@ -33,16 +42,22 @@ http_port ${PROXY_PORT}
 acl SSL_ports port 443
 acl CONNECT method CONNECT
 acl corporate_clients src ${clientCidrs}
+acl to_metadata dst 169.254.0.0/16
+acl to_loopback dst 127.0.0.0/8
 
-# Restrict CONNECT to the SSL port (443). This is a PORT rule, not a
-# destination allowlist - any host is reachable on 443.
+# SSRF defense: never proxy to instance metadata (IMDS) or loopback, even on 443.
+http_access deny to_metadata
+http_access deny to_loopback
+
+# Restrict CONNECT to the SSL port (443). This is a PORT rule, not a destination
+# allowlist - any host is reachable on 443.
 http_access deny CONNECT !SSL_ports
 
-# Allow corporate clients. The security group already restricts inbound to
-# these CIDRs; this ACL is defense-in-depth. No destination allowlist by design
-# (forward to any host). To tighten later, add a domain-allowlist ACL and gate
-# http_access on it (see README).
-http_access allow corporate_clients
+# Allow ONLY HTTPS CONNECT tunnels from corporate clients. Plain-HTTP (non-CONNECT)
+# relay is intentionally NOT allowed, so the proxy cannot be used to GET arbitrary
+# URLs (e.g. the metadata endpoint). No destination allowlist by design; to tighten
+# later, add a domain-allowlist ACL and gate http_access on it (see README).
+http_access allow CONNECT corporate_clients
 
 # Deny everything else.
 http_access deny all
@@ -56,8 +71,10 @@ dns_v4_first on
 }
 
 /**
- * Render the Amazon CloudWatch agent configuration that tails the Squid access
- * log into CloudWatch Logs. Metadata only - Squid never logs payload.
+ * Render the Amazon CloudWatch agent configuration. Ships the Squid access log
+ * (connection metadata), Squid's cache.log (start/crash diagnostics), and the
+ * cloud-init bootstrap log so operators can diagnose failures remotely without
+ * SSHing/SSMing into the box. Metadata only - Squid never logs payload.
  */
 export function renderCloudWatchAgentConfig(): string {
   return JSON.stringify(
@@ -70,6 +87,16 @@ export function renderCloudWatchAgentConfig(): string {
                 file_path: SQUID_ACCESS_LOG,
                 log_group_name: SQUID_LOG_GROUP,
                 log_stream_name: '{instance_id}',
+              },
+              {
+                file_path: SQUID_CACHE_LOG,
+                log_group_name: SQUID_DIAG_LOG_GROUP,
+                log_stream_name: '{instance_id}/cache',
+              },
+              {
+                file_path: CLOUD_INIT_LOG,
+                log_group_name: SQUID_DIAG_LOG_GROUP,
+                log_stream_name: '{instance_id}/cloud-init',
               },
             ],
           },

@@ -1,11 +1,16 @@
 import * as cdk from 'aws-cdk-lib';
 import { AmazonLinuxCpuType } from 'aws-cdk-lib/aws-ec2';
 import { Template } from 'aws-cdk-lib/assertions';
-import { ProxyStack, parseCorpCidrs, cpuTypeForInstanceType } from '../lib/proxy-stack';
+import { ProxyStack, parseCorpCidrs, parseProxyDomain, cpuTypeForInstanceType } from '../lib/proxy-stack';
 
 const SAMPLE_CIDRS = ['203.0.113.0/24'];
+const VALID_DOMAIN_CONTEXT = {
+  domainName: 'claude-proxy.example.com',
+  hostedZoneId: 'Z0123456789ABCDEFGHIJ',
+  hostedZoneName: 'example.com',
+};
 
-function synth(context: Record<string, unknown> = { corpCidrs: SAMPLE_CIDRS }): Template {
+function synth(context: Record<string, unknown> = { corpCidrs: SAMPLE_CIDRS, ...VALID_DOMAIN_CONTEXT }): Template {
   const app = new cdk.App({ context });
   const stack = new ProxyStack(app, 'TestProxyStack');
   return Template.fromStack(stack);
@@ -28,7 +33,7 @@ describe('ProxyStack scaffold', () => {
 
 describe('ProxyStack networking', () => {
   it('should allow inbound 3128 only from the corporate CIDRs when synthesized', () => {
-    const template = synth({ corpCidrs: ['203.0.113.0/24'] });
+    const template = synth({ corpCidrs: ['203.0.113.0/24'], ...VALID_DOMAIN_CONTEXT });
     const sgs = template.findResources('AWS::EC2::SecurityGroup');
     const ingress = Object.values(sgs).flatMap(
       (sg: { Properties?: { SecurityGroupIngress?: Array<Record<string, unknown>> } }) =>
@@ -59,7 +64,7 @@ describe('ProxyStack networking', () => {
 });
 
 describe('ProxyStack compute', () => {
-  const template = synth({ corpCidrs: ['203.0.113.0/24'] });
+  const template = synth({ corpCidrs: ['203.0.113.0/24'], ...VALID_DOMAIN_CONTEXT });
   const json = JSON.stringify(template.toJSON());
 
   it('should run a t4g.micro ARM64 Amazon Linux 2023 instance by default', () => {
@@ -87,17 +92,27 @@ describe('ProxyStack compute', () => {
     expect(json).toContain(':ec2:recover');
   });
 
-  it('should declare a CloudWatch log group with 90-day retention', () => {
+  it('should declare access and diagnostics CloudWatch log groups with 90-day retention', () => {
+    template.resourceCountIs('AWS::Logs::LogGroup', 2);
     template.hasResourceProperties('AWS::Logs::LogGroup', {
       LogGroupName: '/claude-code-proxy/squid/access',
       RetentionInDays: 90,
     });
+    template.hasResourceProperties('AWS::Logs::LogGroup', {
+      LogGroupName: '/claude-code-proxy/diagnostics',
+      RetentionInDays: 90,
+    });
+  });
+
+  it('should enforce IMDSv2 (token required) on the instance', () => {
+    expect(json).toMatch(/"HttpTokens":\s*"required"/);
   });
 
   it('should output a ready-to-use HTTPS_PROXY value on the proxy port', () => {
-    const outputs = JSON.stringify(template.findOutputs('*'));
-    expect(outputs).toContain('http://');
-    expect(outputs).toContain('3128');
+    const httpsProxyOutput = JSON.stringify(template.findOutputs('HttpsProxyValue'));
+    expect(httpsProxyOutput).toContain('http://');
+    expect(httpsProxyOutput).toContain('3128');
+    expect(httpsProxyOutput).toContain('claude-proxy.example.com');
   });
 
   it('should bootstrap squid via user-data with the runtime corp CIDR injected', () => {
@@ -122,7 +137,7 @@ describe('cpuTypeForInstanceType', () => {
   });
 
   it('should select an x86_64 AMI when an x86 instance type is configured', () => {
-    const template = synth({ corpCidrs: SAMPLE_CIDRS, instanceType: 't3.micro' });
+    const template = synth({ corpCidrs: SAMPLE_CIDRS, instanceType: 't3.micro', ...VALID_DOMAIN_CONTEXT });
     expect(JSON.stringify(template.toJSON())).toContain('x86_64');
   });
 });
@@ -165,5 +180,69 @@ describe('parseCorpCidrs', () => {
 
   it('should reject a value with an injected newline', () => {
     expect(() => parseCorpCidrs('203.0.113.0/24\nhttp_access allow all')).toThrow();
+  });
+
+  it('should give a clear JSON error for malformed JSON input', () => {
+    expect(() => parseCorpCidrs('["203.0.113.0/24",]')).toThrow(/JSON/);
+  });
+});
+
+describe('ProxyStack custom domain', () => {
+  const template = synth();
+
+  it('should create one Route53 A record pointing at the proxy EIP', () => {
+    template.resourceCountIs('AWS::Route53::RecordSet', 1);
+    const records = template.findResources('AWS::Route53::RecordSet');
+    const record = Object.values(records)[0] as { Properties: Record<string, unknown> };
+    expect(record.Properties['Type']).toBe('A');
+    expect(String(record.Properties['Name'])).toBe('claude-proxy.example.com.');
+    // ResourceRecords must reference the EIP (resolved via Ref -> IP address)
+    expect(JSON.stringify(records)).toContain('ProxyEip');
+  });
+
+  it('should throw at synth when domainName is missing', () => {
+    expect(() => synth({ corpCidrs: SAMPLE_CIDRS, hostedZoneId: 'Z0123456789ABCDEFGHIJ', hostedZoneName: 'example.com' })).toThrow(/domainName/);
+  });
+
+  it('should throw at synth when hostedZoneId is missing', () => {
+    expect(() => synth({ corpCidrs: SAMPLE_CIDRS, domainName: 'claude-proxy.example.com', hostedZoneName: 'example.com' })).toThrow(/hostedZoneId/);
+  });
+
+  it('should throw at synth when hostedZoneName is missing', () => {
+    expect(() => synth({ corpCidrs: SAMPLE_CIDRS, domainName: 'claude-proxy.example.com', hostedZoneId: 'Z0123456789ABCDEFGHIJ' })).toThrow(/hostedZoneName/);
+  });
+});
+
+describe('parseProxyDomain', () => {
+  it('should return a validated object when all three values are valid', () => {
+    expect(parseProxyDomain('claude-proxy.example.com', 'Z0123456789ABCDEFGHIJ', 'example.com')).toEqual({
+      domainName: 'claude-proxy.example.com',
+      hostedZoneId: 'Z0123456789ABCDEFGHIJ',
+      hostedZoneName: 'example.com',
+    });
+  });
+
+  it('should accept apex domain (domainName === hostedZoneName)', () => {
+    expect(() => parseProxyDomain('example.com', 'Z0123456789ABCDEFGHIJ', 'example.com')).not.toThrow();
+  });
+
+  it('should throw when domainName is missing', () => {
+    expect(() => parseProxyDomain('', 'Z0123456789ABCDEFGHIJ', 'example.com')).toThrow(/domainName/);
+  });
+
+  it('should throw when hostedZoneId is missing', () => {
+    expect(() => parseProxyDomain('claude-proxy.example.com', '', 'example.com')).toThrow(/hostedZoneId/);
+  });
+
+  it('should throw when hostedZoneId has an invalid format', () => {
+    expect(() => parseProxyDomain('claude-proxy.example.com', 'not-a-zone-id', 'example.com')).toThrow(/hostedZoneId/);
+  });
+
+  it('should throw when domainName is not within hostedZoneName (sibling domain)', () => {
+    expect(() => parseProxyDomain('notexample.com', 'Z0123456789ABCDEFGHIJ', 'example.com')).toThrow(/domainName/);
+  });
+
+  it('should throw when domainName is not within hostedZoneName (unrelated domain)', () => {
+    expect(() => parseProxyDomain('claude-proxy.other.com', 'Z0123456789ABCDEFGHIJ', 'example.com')).toThrow(/domainName/);
   });
 });
